@@ -1,0 +1,272 @@
+name: CI/CD — Cost Anomaly Detector
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly report — every Monday 8:00 AM IST (2:30 AM UTC)
+    - cron: "30 2 * * 1"
+  workflow_dispatch:
+    inputs:
+      task:
+        description: "Task to run (anomaly_detection or weekly_report)"
+        required: true
+        default: "anomaly_detection"
+        type: choice
+        options: [anomaly_detection, weekly_report]
+
+permissions:
+  id-token: write    # OIDC auth with AWS
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"
+  AWS_REGION: "ap-south-1"
+  LAMBDA_FUNCTION_NAME: "cost-anomaly-detector"
+
+jobs:
+
+  # ── 1. Lint & type check ───────────────────────────────────────────────────
+  lint:
+    name: Lint & type check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dev dependencies
+        run: pip install ruff mypy boto3-stubs[ce,sns]
+
+      - name: Ruff lint
+        run: ruff check src/ lambda/ tests/
+
+      - name: Ruff format check
+        run: ruff format --check src/ lambda/ tests/
+
+      - name: Mypy type check
+        run: mypy src/ lambda/ --ignore-missing-imports
+
+  # ── 2. Unit tests ──────────────────────────────────────────────────────────
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    needs: lint
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run tests with coverage
+        run: |
+          pytest tests/ \
+            --cov=src \
+            --cov-report=term-missing \
+            --cov-report=xml \
+            --cov-fail-under=80 \
+            -v
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-py${{ matrix.python-version }}
+          path: coverage.xml
+
+  # ── 3. Security scan ───────────────────────────────────────────────────────
+  security:
+    name: Security scan
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install Bandit (Python security linter)
+        run: pip install bandit[toml]
+
+      - name: Run Bandit
+        run: bandit -r src/ lambda/ -ll   # flag medium and above severity
+
+      - name: Run pip-audit (dependency CVE check)
+        run: |
+          pip install pip-audit
+          pip-audit -r requirements.txt
+
+  # ── 4. Build Lambda package ────────────────────────────────────────────────
+  build:
+    name: Build Lambda package
+    runs-on: ubuntu-latest
+    needs: [test, security]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Build deployment package
+        run: |
+          mkdir -p dist/package
+
+          # Install runtime dependencies into the package folder
+          pip install -r requirements.txt --target dist/package
+
+          # Copy source code
+          cp -r src/   dist/package/src/
+          cp -r lambda/ dist/package/lambda/
+
+          # Create zip
+          cd dist/package
+          zip -r9 ../lambda-package.zip .
+          cd ../..
+
+          echo "Package size: $(du -sh dist/lambda-package.zip | cut -f1)"
+
+      - name: Upload Lambda package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lambda-package
+          path: dist/lambda-package.zip
+          retention-days: 7
+
+  # ── 5. Deploy to Lambda (on merge to main) ─────────────────────────────────
+  deploy:
+    name: Deploy to Lambda
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: production
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download Lambda package
+        uses: actions/download-artifact@v4
+        with:
+          name: lambda-package
+
+      - name: Update Lambda function code
+        run: |
+          aws lambda update-function-code \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }} \
+            --zip-file fileb://lambda-package.zip \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Wait for update to complete
+        run: |
+          aws lambda wait function-updated \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }} \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Update Lambda environment variables
+        run: |
+          aws lambda update-function-configuration \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }} \
+            --environment "Variables={
+              SLACK_WEBHOOK_URL=${{ secrets.SLACK_WEBHOOK_URL }},
+              SNS_TOPIC_ARN=${{ secrets.SNS_TOPIC_ARN }},
+              LOOKBACK_DAYS=30,
+              CHECK_DAYS=3,
+              Z_THRESHOLD=2.0,
+              PCT_THRESHOLD=20.0
+            }" \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Smoke test — invoke Lambda
+        run: |
+          RESPONSE=$(aws lambda invoke \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }} \
+            --payload '{"task":"anomaly_detection"}' \
+            --region ${{ env.AWS_REGION }} \
+            --cli-binary-format raw-in-base64-out \
+            /tmp/response.json && cat /tmp/response.json)
+
+          echo "Lambda response: $RESPONSE"
+
+          # Fail if statusCode is not 200
+          STATUS=$(echo $RESPONSE | python3 -c "import sys,json; print(json.load(sys.stdin).get('statusCode', 0))")
+          if [ "$STATUS" != "200" ]; then
+            echo "Smoke test FAILED — Lambda returned statusCode $STATUS"
+            exit 1
+          fi
+          echo "Smoke test PASSED"
+
+  # ── 6. Scheduled anomaly detection (daily via cron) ───────────────────────
+  run-anomaly-detection:
+    name: Run anomaly detection
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.task == 'anomaly_detection')
+    environment: production
+
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Invoke Lambda — anomaly detection
+        run: |
+          aws lambda invoke \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }} \
+            --payload '{"task":"anomaly_detection"}' \
+            --region ${{ env.AWS_REGION }} \
+            --cli-binary-format raw-in-base64-out \
+            /tmp/response.json
+
+          cat /tmp/response.json
+
+  # ── 7. Weekly report (Mondays) ─────────────────────────────────────────────
+  run-weekly-report:
+    name: Run weekly report
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.task == 'weekly_report'
+    environment: production
+
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Invoke Lambda — weekly report
+        run: |
+          aws lambda invoke \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }} \
+            --payload '{"task":"weekly_report"}' \
+            --region ${{ env.AWS_REGION }} \
+            --cli-binary-format raw-in-base64-out \
+            /tmp/response.json
+
+          cat /tmp/response.json
